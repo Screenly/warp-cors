@@ -76,12 +76,19 @@ fn is_device_address(address: IpAddr) -> bool {
 /// True when a proxied request must not reach this address: it is loopback, or
 /// it is one the device itself answers on.
 pub(crate) fn is_blocked_address(address: IpAddr) -> bool {
+    is_blocked_address_with_device_check(address, is_device_address)
+}
+
+fn is_blocked_address_with_device_check(
+    address: IpAddr,
+    is_device: impl FnOnce(IpAddr) -> bool,
+) -> bool {
     let address = unmapped(address);
     // All of 0.0.0.0/8 means this host, but only 0.0.0.0 itself is unspecified.
     address.is_loopback()
         || address.is_unspecified()
         || matches!(address, IpAddr::V4(v4) if v4.octets()[0] == 0)
-        || is_device_address(address)
+        || is_device(address)
 }
 
 /// Refuses a URL that must not be fetched, naming the class of refusal and the
@@ -271,15 +278,39 @@ mod tests {
     }
 
     // A player sits on a customer network and content there is fair game, so the
-    // private ranges must stay reachable.
+    // private ranges must stay reachable when they do not belong to this device.
     #[test]
     fn is_blocked_address_when_private_class_a_should_allow() {
-        assert!(!is_blocked_address("10.1.2.3".parse().unwrap()));
+        assert!(!is_blocked_address_with_device_check(
+            "10.1.2.3".parse().unwrap(),
+            |_| false,
+        ));
     }
 
     #[test]
     fn is_blocked_address_when_private_class_c_should_allow() {
-        assert!(!is_blocked_address("192.168.1.1".parse().unwrap()));
+        assert!(!is_blocked_address_with_device_check(
+            "192.168.1.1".parse().unwrap(),
+            |_| false,
+        ));
+    }
+
+    #[test]
+    fn is_blocked_address_when_private_address_belongs_to_device_should_block() {
+        assert!(is_blocked_address_with_device_check(
+            "192.168.1.1".parse().unwrap(),
+            |_| true,
+        ));
+    }
+
+    #[test]
+    fn is_blocked_address_when_ipv4_mapped_device_address_should_block() {
+        let device_ipv4: IpAddr = "192.168.1.1".parse().unwrap();
+
+        assert!(is_blocked_address_with_device_check(
+            "::ffff:192.168.1.1".parse().unwrap(),
+            |address| address == device_ipv4,
+        ));
     }
 
     #[tokio::test]

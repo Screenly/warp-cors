@@ -77,7 +77,7 @@ fn refusal_in_chain(err: &(dyn std::error::Error + 'static)) -> Option<Error> {
 
 impl Error {
     /// A refused target is the caller's fault; everything else is ours.
-    fn status_code(&self) -> u16 {
+    pub(crate) fn status_code(&self) -> u16 {
         match self {
             Error::BlockedTarget(_) => 403,
             _ => 500,
