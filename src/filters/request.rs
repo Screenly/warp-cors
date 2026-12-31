@@ -28,7 +28,7 @@ async fn create_request(
     body: impl Stream<Item = Result<impl Buf, warp::Error>> + Send + Sync + 'static,
     host: String,
 ) -> Result<Request<Body>, Rejection> {
-    if let Err(refusal) = ssrf::check_url_blocked(&url).await {
+    if let Err(refusal) = ssrf::check_url_blocked(&url) {
         error!("Refusing to proxy request: {}", refusal);
         return Err(warp::reject::custom(refusal));
     }

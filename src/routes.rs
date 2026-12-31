@@ -134,6 +134,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proxy_when_target_hostname_resolves_to_loopback_should_refuse_with_cors_headers() {
+        let routes = routes("warp-cors".to_owned());
+
+        let response = warp::test::request()
+            .method("GET")
+            .header("origin", "http://127.0.0.1:34567")
+            .path("/http://localhost:4040/api/v3/screens/")
+            .reply(&routes)
+            .await;
+
+        assert_eq!(response.status(), 403);
+        assert_eq!(
+            response
+                .headers()
+                .get("access-control-allow-origin")
+                .expect("a resolver refusal must still carry CORS headers"),
+            "http://127.0.0.1:34567"
+        );
+        assert_eq!(
+            std::str::from_utf8(response.body()).expect("error response body should be UTF-8"),
+            r#"{"code":403,"message":"Target is an address of this device"}"#
+        );
+    }
+
+    #[tokio::test]
     async fn test_preflight() {
         let preflight = preflight();
 

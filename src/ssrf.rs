@@ -15,7 +15,7 @@
 
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 
 use log::error;
 
@@ -28,12 +28,15 @@ use crate::error::Error;
 /// an https request connects to port 80.
 const ANY_PORT: u16 = 0;
 
-/// Unwraps ::ffff:a.b.c.d to the v4 address actually connected to, so the
-/// std predicates below see it.
-fn unmapped(address: IpAddr) -> IpAddr {
+/// Unwraps ::ffff:a.b.c.d to the v4 address actually connected to and zeroes the
+/// port and flow label while keeping any IPv6 scope ID for link-local probes.
+fn unmapped_socket_address(address: SocketAddr) -> SocketAddr {
     match address {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(address, IpAddr::V4),
-        address => address,
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::V4(SocketAddrV4::new(v4, ANY_PORT)),
+            None => SocketAddr::V6(SocketAddrV6::new(*v6.ip(), ANY_PORT, 0, v6.scope_id())),
+        },
+        SocketAddr::V4(v4) => SocketAddr::V4(SocketAddrV4::new(*v4.ip(), ANY_PORT)),
     }
 }
 
@@ -51,9 +54,12 @@ const FAMILY_UNSUPPORTED: i32 = 47;
 ///
 /// Binding a socket to an address only succeeds when the address belongs to one
 /// of the local interfaces, which answers the question without enumerating them
-/// and without going stale when a lease changes. A kernel configured with
-/// `ip_nonlocal_bind` would let any address bind and make this always true, so
-/// loopback is checked separately rather than relying on this alone.
+/// and without going stale when a lease changes. Keeping the `SocketAddr`'s
+/// IPv6 scope ID lets link-local addresses (`fe80::/10`) resolve cleanly to
+/// `AddrNotAvailable` for remote LAN peers instead of failing with `EINVAL`. A
+/// kernel configured with `ip_nonlocal_bind` would let any address bind and
+/// make this always true, so loopback is checked separately rather than relying
+/// on this alone.
 ///
 /// Two failures mean the address is not one to refuse: `AddrNotAvailable`, which
 /// is the kernel saying no interface holds it, and a family it will not give us
@@ -61,8 +67,8 @@ const FAMILY_UNSUPPORTED: i32 = 47;
 /// reached under a burst of concurrent requests, a sandbox refusing the syscall
 /// — and a check that cannot answer must not hand back "safe", or the block
 /// quietly stops applying exactly when the proxy is busiest.
-fn is_device_address(address: IpAddr) -> bool {
-    match UdpSocket::bind(SocketAddr::new(address, ANY_PORT)) {
+fn is_device_socket_address(address: SocketAddr) -> bool {
+    match UdpSocket::bind(address) {
         Ok(_) => true,
         Err(error) if error.kind() == io::ErrorKind::AddrNotAvailable => false,
         Err(error) if error.raw_os_error() == Some(FAMILY_UNSUPPORTED) => false,
@@ -76,73 +82,52 @@ fn is_device_address(address: IpAddr) -> bool {
 /// True when a proxied request must not reach this address: it is loopback, or
 /// it is one the device itself answers on.
 pub(crate) fn is_blocked_address(address: IpAddr) -> bool {
-    is_blocked_address_with_device_check(address, is_device_address)
+    is_blocked_socket_address(SocketAddr::new(address, ANY_PORT))
 }
 
-fn is_blocked_address_with_device_check(
-    address: IpAddr,
-    is_device: impl FnOnce(IpAddr) -> bool,
+fn is_blocked_socket_address(address: SocketAddr) -> bool {
+    is_blocked_socket_address_with_device_check(address, is_device_socket_address)
+}
+
+fn is_blocked_socket_address_with_device_check(
+    address: SocketAddr,
+    is_device: impl FnOnce(SocketAddr) -> bool,
 ) -> bool {
-    let address = unmapped(address);
+    let address = unmapped_socket_address(address);
+    let ip = address.ip();
     // All of 0.0.0.0/8 means this host, but only 0.0.0.0 itself is unspecified.
-    address.is_loopback()
-        || address.is_unspecified()
-        || matches!(address, IpAddr::V4(v4) if v4.octets()[0] == 0)
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || matches!(ip, IpAddr::V4(v4) if v4.octets()[0] == 0)
         || is_device(address)
 }
 
-/// Refuses a URL that must not be fetched, naming the class of refusal and the
-/// URL but never the resolved address.
+/// Refuses a URL whose scheme or literal address must not be fetched, naming
+/// the class of refusal and the URL.
 ///
-/// A literal address is decided without a lookup; a hostname is resolved and no
-/// address it answers with may name the device, so a name pointing at loopback
-/// is refused as well. A hostname that does not resolve is refused, because it
-/// cannot be vetted.
-pub(crate) async fn check_url_blocked(url: &url::Url) -> Result<(), Error> {
+/// Literal addresses bypass `reqwest`'s custom DNS resolver, so they are vetted
+/// here before the request is built. Hostnames are left to
+/// [`PublicAddressResolver`] so each connection resolves and vets them once,
+/// with no redundant preflight lookup and no TOCTOU window between lookups.
+pub(crate) fn check_url_blocked(url: &url::Url) -> Result<(), Error> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(Error::BlockedTarget(format!(
             "Target scheme is not allowed: {url}"
         )));
     }
 
-    let device_address = || {
-        Err(Error::BlockedTarget(format!(
-            "Target is an address of this device: {url}"
-        )))
-    };
-
-    let domain = match url.host() {
-        Some(url::Host::Ipv4(address)) if is_blocked_address(IpAddr::V4(address)) => {
-            return device_address()
-        }
-        Some(url::Host::Ipv6(address)) if is_blocked_address(IpAddr::V6(address)) => {
-            return device_address()
-        }
-        Some(url::Host::Domain(domain)) => domain,
-        // A literal address this device does not answer on, or no host at all.
-        _ => return Ok(()),
-    };
-
-    let mut addresses = match tokio::net::lookup_host((domain, ANY_PORT)).await {
-        Ok(resolved) => resolved.peekable(),
-        Err(_) => {
-            return Err(Error::BlockedTarget(format!(
-                "Target host does not resolve: {url}"
-            )))
-        }
-    };
-
-    if addresses.peek().is_none() {
-        return Err(Error::BlockedTarget(format!(
-            "Target host does not resolve: {url}"
-        )));
+    match url.host() {
+        Some(url::Host::Ipv4(address)) if is_blocked_address(IpAddr::V4(address)) => Err(
+            Error::BlockedTarget(format!("Target is an address of this device: {url}")),
+        ),
+        Some(url::Host::Ipv6(address)) if is_blocked_address(IpAddr::V6(address)) => Err(
+            Error::BlockedTarget(format!("Target is an address of this device: {url}")),
+        ),
+        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_) | url::Host::Domain(_)) => Ok(()),
+        None => Err(Error::BlockedTarget(format!(
+            "Target URL has no host: {url}"
+        ))),
     }
-
-    if addresses.any(|address| is_blocked_address(address.ip())) {
-        return device_address();
-    }
-
-    Ok(())
 }
 
 /// The resolver the HTTP client connects through, which refuses to hand back an
@@ -165,7 +150,7 @@ impl reqwest::dns::Resolve for PublicAddressResolver {
 
             if resolved
                 .iter()
-                .any(|address| is_blocked_address(address.ip()))
+                .any(|address| is_blocked_socket_address(*address))
             {
                 error!("Refusing to resolve a host that names this device");
                 return Err(Box::new(DeviceAddress) as Box<dyn std::error::Error + Send + Sync>);
@@ -237,9 +222,10 @@ mod tests {
     // failure that actually answers the question.
     #[test]
     fn is_device_address_when_no_interface_holds_it_should_be_false() {
-        assert!(!is_device_address(
-            "192.0.2.1".parse().expect("a valid address")
-        ));
+        assert!(!is_device_socket_address(SocketAddr::new(
+            "192.0.2.1".parse().expect("a valid address"),
+            ANY_PORT,
+        )));
     }
 
     #[test]
@@ -256,7 +242,7 @@ mod tests {
             return;
         }
 
-        assert!(is_device_address(local));
+        assert!(is_device_socket_address(SocketAddr::new(local, ANY_PORT)));
         assert!(is_blocked_address(local));
     }
 
@@ -281,42 +267,100 @@ mod tests {
     // private ranges must stay reachable when they do not belong to this device.
     #[test]
     fn is_blocked_address_when_private_class_a_should_allow() {
-        assert!(!is_blocked_address_with_device_check(
-            "10.1.2.3".parse().unwrap(),
+        assert!(!is_blocked_socket_address_with_device_check(
+            SocketAddr::new("10.1.2.3".parse().unwrap(), ANY_PORT),
             |_| false,
         ));
     }
 
     #[test]
     fn is_blocked_address_when_private_class_c_should_allow() {
-        assert!(!is_blocked_address_with_device_check(
-            "192.168.1.1".parse().unwrap(),
+        assert!(!is_blocked_socket_address_with_device_check(
+            SocketAddr::new("192.168.1.1".parse().unwrap(), ANY_PORT),
             |_| false,
         ));
     }
 
     #[test]
     fn is_blocked_address_when_private_address_belongs_to_device_should_block() {
-        assert!(is_blocked_address_with_device_check(
-            "192.168.1.1".parse().unwrap(),
+        assert!(is_blocked_socket_address_with_device_check(
+            SocketAddr::new("192.168.1.1".parse().unwrap(), ANY_PORT),
             |_| true,
         ));
     }
 
     #[test]
     fn is_blocked_address_when_ipv4_mapped_device_address_should_block() {
-        let device_ipv4: IpAddr = "192.168.1.1".parse().unwrap();
+        let device_ipv4 = SocketAddr::new("192.168.1.1".parse().unwrap(), ANY_PORT);
 
-        assert!(is_blocked_address_with_device_check(
-            "::ffff:192.168.1.1".parse().unwrap(),
+        assert!(is_blocked_socket_address_with_device_check(
+            SocketAddr::new("::ffff:192.168.1.1".parse().unwrap(), 8080),
             |address| address == device_ipv4,
         ));
     }
 
-    #[tokio::test]
-    async fn check_url_blocked_when_loopback_literal_should_refuse() {
+    #[test]
+    fn is_blocked_socket_address_when_scoped_ipv6_is_remote_should_preserve_scope_id_and_allow() {
+        let remote_peer = SocketAddr::V6(SocketAddrV6::new(
+            "fe80::dead:beef".parse().expect("a valid IPv6 address"),
+            8080,
+            12,
+            7,
+        ));
+        let expected_probe = SocketAddr::V6(SocketAddrV6::new(
+            "fe80::dead:beef".parse().expect("a valid IPv6 address"),
+            ANY_PORT,
+            0,
+            7,
+        ));
+
+        let blocked = is_blocked_socket_address_with_device_check(remote_peer, |probe| {
+            assert_eq!(probe, expected_probe);
+            false
+        });
+
+        assert!(!blocked);
+    }
+
+    #[test]
+    fn is_blocked_socket_address_when_scoped_ipv6_is_local_should_preserve_scope_id_and_block() {
+        let local_peer = SocketAddr::V6(SocketAddrV6::new(
+            "fe80::1".parse().expect("a valid IPv6 address"),
+            443,
+            0,
+            3,
+        ));
+        let expected_probe = SocketAddr::V6(SocketAddrV6::new(
+            "fe80::1".parse().expect("a valid IPv6 address"),
+            ANY_PORT,
+            0,
+            3,
+        ));
+
+        let blocked = is_blocked_socket_address_with_device_check(local_peer, |probe| {
+            assert_eq!(probe, expected_probe);
+            true
+        });
+
+        assert!(blocked);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn is_device_socket_address_when_remote_link_local_ipv6_has_scope_id_should_be_false() {
+        let remote_link_local = SocketAddr::V6(SocketAddrV6::new(
+            "fe80::dead:beef".parse().expect("a valid IPv6 address"),
+            ANY_PORT,
+            0,
+            1,
+        ));
+
+        assert!(!is_device_socket_address(remote_link_local));
+    }
+
+    #[test]
+    fn check_url_blocked_when_loopback_literal_should_refuse() {
         let refusal = check_url_blocked(&parse("http://127.0.0.1:4040/api/v3/screens/"))
-            .await
             .expect_err("this target must be refused");
 
         assert_eq!(
@@ -325,10 +369,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn check_url_blocked_when_ipv6_loopback_literal_should_refuse() {
+    #[test]
+    fn check_url_blocked_when_ipv6_loopback_literal_should_refuse() {
         let refusal = check_url_blocked(&parse("http://[::1]:3030/"))
-            .await
             .expect_err("this target must be refused");
 
         assert_eq!(
@@ -337,10 +380,26 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn check_url_blocked_when_scheme_is_not_http_should_refuse() {
+    #[test]
+    fn check_url_blocked_when_loopback_uses_non_canonical_literal_should_refuse() {
+        for target in [
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://[::ffff:127.0.0.1]/",
+        ] {
+            let parsed = parse(target);
+            let refusal = check_url_blocked(&parsed).expect_err("this target must be refused");
+
+            assert_eq!(
+                refusal.to_string(),
+                format!("Target is an address of this device: {parsed}")
+            );
+        }
+    }
+
+    #[test]
+    fn check_url_blocked_when_scheme_is_not_http_should_refuse() {
         let refusal = check_url_blocked(&parse("file:///etc/passwd"))
-            .await
             .expect_err("this target must be refused");
 
         assert_eq!(
@@ -349,36 +408,18 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn check_url_blocked_when_public_literal_should_allow() {
+    #[test]
+    fn check_url_blocked_when_public_literal_should_allow() {
         check_url_blocked(&parse("https://93.184.216.34/index.html"))
-            .await
             .expect("a public literal must be allowed");
     }
 
-    #[tokio::test]
-    async fn check_url_blocked_when_a_name_resolves_to_loopback_should_refuse() {
-        let refusal = check_url_blocked(&parse("http://localhost:4040/api/v3/screens/"))
-            .await
-            .expect_err("this target must be refused");
-
-        assert_eq!(
-            refusal.to_string(),
-            "Target is an address of this device: http://localhost:4040/api/v3/screens/"
-        );
-    }
-
-    // .invalid is reserved precisely so it never resolves anywhere.
-    #[tokio::test]
-    async fn check_url_blocked_when_a_name_does_not_resolve_should_refuse() {
-        let refusal = check_url_blocked(&parse("http://player.invalid/api/"))
-            .await
-            .expect_err("this target must be refused");
-
-        assert_eq!(
-            refusal.to_string(),
-            "Target host does not resolve: http://player.invalid/api/"
-        );
+    // Hostnames are resolved and vetted once on connect by PublicAddressResolver.
+    // .invalid never resolves, so Ok(()) here proves check_url_blocked does no DNS.
+    #[test]
+    fn check_url_blocked_when_host_is_domain_should_defer_dns_to_resolver() {
+        check_url_blocked(&parse("http://player.invalid/api/"))
+            .expect("hostnames must be vetted once by PublicAddressResolver, not resolved twice");
     }
 
     #[tokio::test]
@@ -392,5 +433,15 @@ mod tests {
         };
 
         assert_eq!(refusal.to_string(), "Target is an address of this device");
+    }
+
+    #[tokio::test]
+    async fn resolve_when_the_name_does_not_resolve_should_return_error() {
+        use reqwest::dns::Resolve;
+
+        let name = "player.invalid"
+            .parse()
+            .expect("player.invalid is a valid name");
+        assert!(PublicAddressResolver.resolve(name).await.is_err());
     }
 }
